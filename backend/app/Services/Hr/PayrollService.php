@@ -341,9 +341,45 @@ class PayrollService
         $locked=PayrollRun::query()->where('business_id',$actor->business_id)->whereIn('status',['APPROVED','PAID'])->whereDate('period_start','<=',$data['effective_date'])->whereDate('period_end','>=',$data['effective_date'])->exists();
         if($locked) throw new DomainException('This date is already inside Approved/Paid payroll. Create the correction with a future payroll effective date.');
         $now=$this->clock->now();
-        $adjustment=PayrollAdjustment::query()->create(['business_id'=>$actor->business_id,'code'=>$this->codes->next('PAYROLL_ADJUSTMENT:'.$now->format('my'),'PADJ-'.$now->format('my').'-',5,$actor->business_id),'personnel_id'=>$personnel->id,'effective_date'=>$data['effective_date'],'adjustment_type'=>$data['adjustment_type']??'OTHER','amount'=>$data['amount'],'description'=>$data['description'],'reason'=>$data['reason'],'status'=>'OPEN','created_by'=>$actor->id]);
+        $adjustment=PayrollAdjustment::query()->create(['business_id'=>$actor->business_id,'code'=>$this->codes->next('PAYROLL_ADJUSTMENT:'.$now->format('my'),'PADJ-'.$now->format('my').'-',5,$actor->business_id),'personnel_id'=>$personnel->id,'effective_date'=>$data['effective_date'],'adjustment_type'=>$data['adjustment_type']??'OTHER','amount'=>$data['amount'],'description'=>$data['description'],'reason'=>$data['reason'],'status'=>'PENDING_APPROVAL','created_by'=>$actor->id]);
         $this->audit->record(action:'CREATE_PAYROLL_ADJUSTMENT',module:'payroll',entityType:PayrollAdjustment::class,entityId:$adjustment->id,after:$adjustment->toArray(),reason:(string)$data['reason'],actor:$actor);
         return $adjustment;
+    }
+
+    public function approveAdjustment(User $actor, PayrollAdjustment $adjustment): PayrollAdjustment
+    {
+        return DB::transaction(function() use($actor,$adjustment){
+            $row=$this->lockPendingAdjustment($actor,$adjustment);
+            if((int)$row->created_by===(int)$actor->id) throw new DomainException('You cannot approve a payroll adjustment you requested. Another approver must review it.');
+            $locked=PayrollRun::query()->where('business_id',$row->business_id)->whereIn('status',['APPROVED','PAID'])->whereDate('period_start','<=',$row->effective_date)->whereDate('period_end','>=',$row->effective_date)->exists();
+            if($locked) throw new DomainException('This adjustment date is already inside Approved/Paid payroll. Reject it and create the correction with a future payroll effective date.');
+            $before=$row->toArray();
+            $row->update(['status'=>'OPEN','reviewed_by'=>$actor->id,'reviewed_at'=>$this->clock->now()]);
+            $fresh=$row->refresh();
+            $this->audit->record(action:'APPROVE_PAYROLL_ADJUSTMENT',module:'payroll',entityType:PayrollAdjustment::class,entityId:$fresh->id,before:$before,after:$fresh->toArray(),reason:'Payroll adjustment approved.',actor:$actor);
+            return $fresh;
+        });
+    }
+
+    public function rejectAdjustment(User $actor, PayrollAdjustment $adjustment, string $notes): PayrollAdjustment
+    {
+        return DB::transaction(function() use($actor,$adjustment,$notes){
+            $row=$this->lockPendingAdjustment($actor,$adjustment);
+            if((int)$row->created_by===(int)$actor->id) throw new DomainException('You cannot reject a payroll adjustment you requested. Another approver must review it.');
+            $before=$row->toArray();
+            $row->update(['status'=>'REJECTED','reviewed_by'=>$actor->id,'reviewed_at'=>$this->clock->now(),'review_notes'=>trim($notes)]);
+            $fresh=$row->refresh();
+            $this->audit->record(action:'REJECT_PAYROLL_ADJUSTMENT',module:'payroll',entityType:PayrollAdjustment::class,entityId:$fresh->id,before:$before,after:$fresh->toArray(),reason:trim($notes),actor:$actor);
+            return $fresh;
+        });
+    }
+
+    private function lockPendingAdjustment(User $actor, PayrollAdjustment $adjustment): PayrollAdjustment
+    {
+        if((int)$adjustment->business_id!==(int)$actor->business_id) abort(404);
+        $row=PayrollAdjustment::query()->whereKey($adjustment->id)->lockForUpdate()->firstOrFail();
+        if($row->status!=='PENDING_APPROVAL') throw new DomainException('Only payroll adjustments that are Pending Approval can be approved or rejected.');
+        return $row;
     }
 
     public function reverseAdjustment(User $actor, PayrollAdjustment $adjustment, ?string $reason = null): PayrollAdjustment
@@ -360,12 +396,14 @@ class PayrollService
 
     private function serializeAdjustments(User $actor): Collection
     {
-        $rows=PayrollAdjustment::query()->where('business_id',$actor->business_id)->whereIn('status',['OPEN','IN_PAYROLL_DRAFT'])->with('personnel')->orderByDesc('effective_date')->get();
+        $rows=PayrollAdjustment::query()->where('business_id',$actor->business_id)->whereIn('status',['PENDING_APPROVAL','OPEN','IN_PAYROLL_DRAFT'])->with(['personnel','requester'])->orderByRaw("CASE WHEN status='PENDING_APPROVAL' THEN 0 ELSE 1 END")->orderByDesc('effective_date')->get();
         $pending=ReversalApprovalRequest::query()->where('business_id',$actor->business_id)->where('source_type','PAYROLL_ADJUSTMENT')->whereIn('source_id',$rows->pluck('id'))->where('status','PENDING')->with(['requester','reviewer'])->get()->keyBy('source_id');
         return $rows->map(fn($a)=>[
             'id'=>$a->id,'code'=>$a->code,'effective_date'=>$a->effective_date?->toDateString(),
             'personnel'=>['id'=>$a->personnel_id,'name'=>$a->personnel?->full_name],
             'adjustment_type'=>$a->adjustment_type,'amount'=>(float)$a->amount,'description'=>$a->description,'reason'=>$a->reason,'status'=>$a->status,
+            'requested_by'=>['id'=>$a->created_by,'name'=>$a->requester?->display_name ?: $a->requester?->name],
+            'requested_by_me'=>(int)$a->created_by===(int)$actor->id,
             'pending_reversal'=>\App\Services\Accounting\ReversalApprovalService::serialize($pending->get($a->id)),
         ])->values();
     }
@@ -423,6 +461,9 @@ class PayrollService
             ->when($run->branch_id,fn($q)=>$q->whereHas('personnel',fn($p)=>$p->where('branch_id',$run->branch_id)))->count();
         $openAdjust=PayrollAdjustment::query()->where('business_id',$run->business_id)->where('status','OPEN')->whereDate('effective_date','>=',$run->period_start)->whereDate('effective_date','<=',$run->period_end)
             ->when($run->branch_id,fn($q)=>$q->whereHas('personnel',fn($p)=>$p->where('branch_id',$run->branch_id)))->count();
+        $pendingAdjust=PayrollAdjustment::query()->where('business_id',$run->business_id)->where('status','PENDING_APPROVAL')->whereDate('effective_date','>=',$run->period_start)->whereDate('effective_date','<=',$run->period_end)
+            ->when($run->branch_id,fn($q)=>$q->whereHas('personnel',fn($p)=>$p->where('branch_id',$run->branch_id)))->count();
+        if($pendingAdjust>0)$exceptions[]=['code'=>'PENDING_PAYROLL_ADJUSTMENT','severity'=>'BLOCKING','message'=>$pendingAdjust.' payroll adjustment(s) inside this payroll period are still Pending Approval. Approve or reject them, then recalculate.'];
         $openEarnings=CommissionEarning::query()->where('business_id',$run->business_id)->where('status','OPEN')->whereDate('work_date','>=',$run->period_start)->whereDate('work_date','<=',$run->period_end)
             ->when($run->branch_id,fn($q)=>$q->whereHas('personnel',fn($p)=>$p->where('branch_id',$run->branch_id)))->count();
         $newRecoveries=$this->payrollRecoveries->createdAfterCalculation($run);

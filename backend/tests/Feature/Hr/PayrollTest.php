@@ -408,6 +408,11 @@ test('open payroll adjustment reversal requires approval before changing payroll
     ])->assertCreated();
 
     $adjustmentId = $created->json('adjustment.id');
+    $approver = foundationUser('ROLE-SA');
+    $this->actingAs($approver)->postJson('/api/v1/hr/payroll-adjustments/'.$adjustmentId.'/approve')
+        ->assertOk()
+        ->assertJsonPath('adjustment.status', 'OPEN');
+
     $request = $this->actingAs($this->admin)
         ->postJson('/api/v1/hr/payroll-adjustments/'.$adjustmentId.'/reverse', ['reason_reference_id' => $this->workflowReasonId('WRONG_EMPLOYEE'), 'reason' => 'Correction was entered against the wrong employee.'])
         ->assertCreated()
@@ -426,4 +431,70 @@ test('open payroll adjustment reversal requires approval before changing payroll
         ->assertJsonPath('adjustment.status', 'REVERSED');
 
     expect(\App\Models\PayrollAdjustment::query()->findOrFail($adjustmentId)->status)->toBe('REVERSED');
+});
+
+
+test('new payroll adjustment waits for approval by another approver before payroll picks it up', function () {
+    $created = $this->actingAs($this->admin)->postJson('/api/v1/hr/payroll-adjustments', [
+        'personnel_id' => $this->personnel->id,
+        'effective_date' => '2026-09-18',
+        'adjustment_type' => 'ALLOWANCE',
+        'amount' => 250,
+        'description' => 'Pending allowance',
+        'reason' => 'Pending allowance',
+    ])->assertCreated()
+        ->assertJsonPath('adjustment.status', 'PENDING_APPROVAL');
+
+    $adjustmentId = $created->json('adjustment.id');
+
+    $this->actingAs($this->admin)->getJson('/api/v1/hr/payroll')
+        ->assertOk()
+        ->assertJsonPath('adjustments.0.status', 'PENDING_APPROVAL')
+        ->assertJsonPath('adjustments.0.requested_by_me', true);
+
+    $this->actingAs($this->admin)->postJson('/api/v1/hr/payroll-adjustments/'.$adjustmentId.'/approve')
+        ->assertStatus(422);
+    expect(\App\Models\PayrollAdjustment::query()->findOrFail($adjustmentId)->status)->toBe('PENDING_APPROVAL');
+
+    $approver = foundationUser('ROLE-SA');
+    $this->actingAs($approver)->getJson('/api/v1/hr/payroll')
+        ->assertOk()
+        ->assertJsonPath('adjustments.0.requested_by_me', false);
+
+    $this->actingAs($approver)->postJson('/api/v1/hr/payroll-adjustments/'.$adjustmentId.'/approve')
+        ->assertOk()
+        ->assertJsonPath('adjustment.status', 'OPEN');
+
+    $row = \App\Models\PayrollAdjustment::query()->findOrFail($adjustmentId);
+    expect($row->status)->toBe('OPEN')
+        ->and((int) $row->reviewed_by)->toBe((int) $approver->id);
+
+    $this->actingAs($approver)->postJson('/api/v1/hr/payroll-adjustments/'.$adjustmentId.'/approve')
+        ->assertStatus(422);
+});
+
+test('rejected payroll adjustment is never picked up by payroll', function () {
+    $created = $this->actingAs($this->admin)->postJson('/api/v1/hr/payroll-adjustments', [
+        'personnel_id' => $this->personnel->id,
+        'effective_date' => '2026-09-18',
+        'adjustment_type' => 'BONUS',
+        'amount' => 300,
+        'description' => 'Rejected bonus',
+        'reason' => 'Rejected bonus',
+    ])->assertCreated();
+
+    $adjustmentId = $created->json('adjustment.id');
+    $approver = foundationUser('ROLE-SA');
+
+    $this->actingAs($approver)->postJson('/api/v1/hr/payroll-adjustments/'.$adjustmentId.'/reject', ['notes' => 'Not supported by the memo.'])
+        ->assertOk()
+        ->assertJsonPath('adjustment.status', 'REJECTED');
+
+    $row = \App\Models\PayrollAdjustment::query()->findOrFail($adjustmentId);
+    expect($row->status)->toBe('REJECTED')
+        ->and($row->review_notes)->toBe('Not supported by the memo.');
+
+    $this->actingAs($this->admin)->getJson('/api/v1/hr/payroll')
+        ->assertOk()
+        ->assertJsonCount(0, 'adjustments');
 });

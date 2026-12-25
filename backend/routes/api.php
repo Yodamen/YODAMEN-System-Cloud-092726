@@ -606,6 +606,10 @@ Route::prefix('v1')->group(function () {
                 ->middleware('permission:payroll,APPROVE');
             Route::post('/payroll-adjustments', [PayrollController::class, 'adjustment'])
                 ->middleware('permission:payroll,CREATE');
+            Route::post('/payroll-adjustments/{payrollAdjustment}/approve', [PayrollController::class, 'approveAdjustment'])
+                ->middleware('permission:payroll,APPROVE');
+            Route::post('/payroll-adjustments/{payrollAdjustment}/reject', [PayrollController::class, 'rejectAdjustment'])
+                ->middleware('permission:payroll,APPROVE');
             Route::post('/payroll-adjustments/{payrollAdjustment}/reverse', [PayrollController::class, 'reverseAdjustment'])
                 ->middleware('permission:payroll,CREATE');
             Route::post('/payroll-adjustment-reversal-requests/{reversalApprovalRequest}/approve', [PayrollController::class, 'approveAdjustmentReversal'])
