@@ -118,6 +118,38 @@ test('early arrival before scheduled start is not counted as overtime', function
         ->assertJsonPath('attendance.ot_hours', 1);
 });
 
+test('time out within the 15 minute grace period is not counted as overtime', function () {
+    $this->actingAs($this->barberUser)->post('/api/v1/hr/my-attendance/time-in', ['proof' => attendanceProof('grace-in.jpg')], ['Accept' => 'application/json'])->assertCreated();
+
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-09-18 17:15:00', 'Asia/Manila'));
+    $this->actingAs($this->barberUser)->post('/api/v1/hr/my-attendance/time-out', ['proof' => attendanceProof('grace-out.jpg')], ['Accept' => 'application/json'])
+        ->assertOk()
+        ->assertJsonPath('attendance.ot_hours', 0);
+});
+
+test('time out past the grace period counts overtime in full from the shift end', function () {
+    $this->actingAs($this->barberUser)->post('/api/v1/hr/my-attendance/time-in', ['proof' => attendanceProof('past-grace-in.jpg')], ['Accept' => 'application/json'])->assertCreated();
+
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-09-18 17:40:00', 'Asia/Manila'));
+    $attendanceId = $this->actingAs($this->barberUser)->post('/api/v1/hr/my-attendance/time-out', ['proof' => attendanceProof('past-grace-out.jpg')], ['Accept' => 'application/json'])
+        ->assertOk()
+        ->json('attendance.id');
+
+    expect((int) Attendance::query()->findOrFail($attendanceId)->ot_minutes)->toBe(40);
+});
+
+test('overtime grace period can be changed in configuration', function () {
+    config(['yodamen.attendance.ot_grace_minutes' => 0]);
+    $this->actingAs($this->barberUser)->post('/api/v1/hr/my-attendance/time-in', ['proof' => attendanceProof('no-grace-in.jpg')], ['Accept' => 'application/json'])->assertCreated();
+
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-09-18 17:10:00', 'Asia/Manila'));
+    $attendanceId = $this->actingAs($this->barberUser)->post('/api/v1/hr/my-attendance/time-out', ['proof' => attendanceProof('no-grace-out.jpg')], ['Accept' => 'application/json'])
+        ->assertOk()
+        ->json('attendance.id');
+
+    expect((int) Attendance::query()->findOrFail($attendanceId)->ot_minutes)->toBe(10);
+});
+
 test('photo proof is mandatory and duplicate time in is rejected', function () {
     $this->actingAs($this->barberUser)
         ->post('/api/v1/hr/my-attendance/time-in', [], ['Accept' => 'application/json'])

@@ -714,10 +714,23 @@ class AttendanceService
                 return 0;
             }
 
-            return min($workedMinutes, max(0, (int) round($scheduledEnd->diffInMinutes($timeOut))));
+            $minutesPastEnd = min($workedMinutes, max(0, (int) round($scheduledEnd->diffInMinutes($timeOut))));
+
+            return $this->applyOtGrace($minutesPastEnd);
         }
 
-        return $expectedMinutes > 0 ? max(0, $workedMinutes - $expectedMinutes) : 0;
+        return $expectedMinutes > 0 ? $this->applyOtGrace(max(0, $workedMinutes - $expectedMinutes)) : 0;
+    }
+
+    /**
+     * Overtime within the grace period does not count. Once past it, the full
+     * time from the shift end counts as overtime (no deduction of the grace).
+     */
+    private function applyOtGrace(int $minutes): int
+    {
+        $grace = max(0, (int) config('yodamen.attendance.ot_grace_minutes', 15));
+
+        return $minutes > $grace ? $minutes : 0;
     }
 
     private function assertOwned(User $actor, Attendance $attendance): void
