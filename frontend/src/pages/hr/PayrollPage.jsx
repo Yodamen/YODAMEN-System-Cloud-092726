@@ -42,6 +42,8 @@ export default function PayrollPage() {
   const [showAdjustment, setShowAdjustment] = useState(false)
   const [confirmation, setConfirmation] = useState(null)
   const [adjustmentReversal, setAdjustmentReversal] = useState(null)
+  const [adjustmentApproval, setAdjustmentApproval] = useState(null)
+  const [adjustmentReject, setAdjustmentReject] = useState(null)
   const [adjustmentReversalApproval, setAdjustmentReversalApproval] = useState(null)
   const [adjustmentReversalReject, setAdjustmentReversalReject] = useState(null)
   const [paymentForm, setPaymentForm] = useState(null)
@@ -230,6 +232,37 @@ export default function PayrollPage() {
     }
   }
 
+  async function approveAdjustment() {
+    if (!adjustmentApproval) return
+    setBusy(true)
+    setMessage('')
+    try {
+      await api.post(`/v1/hr/payroll-adjustments/${adjustmentApproval.id}/approve`)
+      setAdjustmentApproval(null)
+      await load()
+    } catch (error) {
+      setMessage(getApiErrorMessage(error, 'Unable to approve payroll adjustment.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function rejectAdjustment(event) {
+    event.preventDefault()
+    if (!adjustmentReject) return
+    setBusy(true)
+    setMessage('')
+    try {
+      await api.post(`/v1/hr/payroll-adjustments/${adjustmentReject.id}/reject`, { notes: adjustmentReject.notes })
+      setAdjustmentReject(null)
+      await load()
+    } catch (error) {
+      setMessage(getApiErrorMessage(error, 'Unable to reject payroll adjustment.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function requestReverseAdjustment(row) {
     setAdjustmentReversal({ ...row, reason_reference_id: '', reversal_reason: '', supporting_files: [] })
   }
@@ -314,6 +347,7 @@ export default function PayrollPage() {
 
   const canManageCashAdvanceWaiver = Boolean(user?.role?.code === 'ROLE-MGR')
   const canApproveAdjustmentReversal = hasPermission('payroll', 'APPROVE_REVERSAL')
+  const canApproveAdjustment = hasPermission('payroll', 'APPROVE')
   const blockingExceptions = (detail?.approval_exceptions || []).filter((row) => row.severity === 'BLOCKING')
   const recalculationRequired = blockingExceptions.some((row) => row.code === 'DRAFT_OUT_OF_DATE')
 
@@ -371,10 +405,15 @@ export default function PayrollPage() {
       </section> : null}
 
       {activeSection==='ADJUSTMENTS' ? <section className="content-card">
-        <div className="section-heading"><div><h2>Open Payroll Adjustments</h2><p>Allowances, bonuses, deductions, and corrections that will be picked up by the matching Payroll Draft.</p></div></div>
+        <div className="section-heading"><div><h2>Open Payroll Adjustments</h2><p>Allowances, bonuses, deductions, and corrections. New adjustments wait as Pending Approval until another authorized user approves them, then the matching Payroll Draft picks them up.</p></div></div>
         <div className="table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Personnel</th><th>Type</th><th>Description</th><th>Amount</th><th>Status</th><th className="actions-column">Action</th></tr></thead><tbody>{(data?.adjustments || []).map((row) => {
           const pending = row.pending_reversal
-          return <tr key={row.id}><td>{formatDisplayDate(row.effective_date)}</td><td>{row.personnel?.name}</td><td>{row.adjustment_type}</td><td>{row.description}<span className="table-subline">{row.reason}</span></td><td>{formatPeso(row.amount)}</td><td>{pending ? <span className="status-pill warning">Pending Approval</span> : <span className={`status-pill ${row.status === 'REVERSED' ? 'danger' : row.status === 'OPEN' ? 'info' : 'neutral'}`}>{row.status.replaceAll('_', ' ')}</span>}</td><td className="action-cell"><ActionMenu items={pending ? (canApproveAdjustmentReversal ? [
+          const awaitingApproval = row.status === 'PENDING_APPROVAL'
+          const reviewItems = awaitingApproval && canApproveAdjustment && !row.requested_by_me ? [
+            { label: 'Approve Adjustment', onClick: () => setAdjustmentApproval(row) },
+            { label: 'Reject Adjustment', onClick: () => setAdjustmentReject({ ...row, notes: '' }) },
+          ] : []
+          return <tr key={row.id}><td>{formatDisplayDate(row.effective_date)}</td><td>{row.personnel?.name}</td><td>{row.adjustment_type}</td><td>{row.description}<span className="table-subline">{row.reason}</span>{awaitingApproval && row.requested_by?.name ? <span className="table-subline">Requested by {row.requested_by.name}{row.requested_by_me ? ' (you)' : ''}</span> : null}</td><td>{formatPeso(row.amount)}</td><td>{pending ? <span className="status-pill warning">Reversal Pending Approval</span> : awaitingApproval ? <span className="status-pill warning">Pending Approval</span> : <span className={`status-pill ${row.status === 'REVERSED' ? 'danger' : row.status === 'OPEN' ? 'info' : 'neutral'}`}>{row.status.replaceAll('_', ' ')}</span>}</td><td className="action-cell"><ActionMenu items={awaitingApproval ? reviewItems : pending ? (canApproveAdjustmentReversal ? [
             { label: 'Approve Reversal', onClick: () => setAdjustmentReversalApproval(pending) },
             { label: 'Reject Reversal', onClick: () => setAdjustmentReversalReject({ ...pending, review_reason_reference_id: '', notes: '' }) },
           ] : []) : [row.status === 'OPEN' && hasPermission('payroll', 'CREATE') ? { label: 'Request Reversal', onClick: () => requestReverseAdjustment(row) } : null]} /></td></tr>
@@ -409,6 +448,10 @@ export default function PayrollPage() {
       </form></Modal> : null}
 
       {adjustmentReversal ? <Modal title={`Request Reversal · ${adjustmentReversal.code}`} subtitle="The adjustment remains active until an authorized user approves this request." onClose={() => setAdjustmentReversal(null)}><form className="page-stack" onSubmit={submitAdjustmentReversal}><div className="request-detail-grid"><div><span>Personnel</span><strong>{adjustmentReversal.personnel?.name || '—'}</strong></div><div><span>Amount</span><strong>{formatPeso(adjustmentReversal.amount)}</strong></div></div><WorkflowReasonSelect context="PAYROLL_ADJUSTMENT_REVERSAL" value={adjustmentReversal.reason_reference_id} onChange={(e) => setAdjustmentReversal((current) => ({ ...current, reason_reference_id: e.target.value }))}/><label className="form-field"><span>Details</span><textarea required minLength="5" rows="4" value={adjustmentReversal.reversal_reason} onChange={(e) => setAdjustmentReversal((current) => ({ ...current, reversal_reason: e.target.value }))} /></label><SupportingDocumentField files={adjustmentReversal.supporting_files || []} onChange={(files) => setAdjustmentReversal((current) => ({ ...current, supporting_files: files }))} label="Supporting Document" hint="Optional. Attach evidence supporting this payroll adjustment reversal." /><div className="modal-actions"><button className="secondary-button" type="button" onClick={() => setAdjustmentReversal(null)}>Cancel</button><button className="danger-button" disabled={busy}>Submit for Approval</button></div></form></Modal> : null}
+
+      {adjustmentApproval ? <ActionConfirmationModal title="Approve Payroll Adjustment" message="Approve this adjustment? It will be included in the matching Payroll Draft." details={[{ label: 'Adjustment', value: adjustmentApproval.code }, { label: 'Personnel', value: adjustmentApproval.personnel?.name || '—' }, { label: 'Amount', value: formatPeso(adjustmentApproval.amount) }, { label: 'Requested by', value: adjustmentApproval.requested_by?.name || '—' }]} confirmLabel="Approve Adjustment" busy={busy} onCancel={() => setAdjustmentApproval(null)} onConfirm={approveAdjustment} /> : null}
+
+      {adjustmentReject ? <Modal title="Reject Payroll Adjustment" subtitle={adjustmentReject.code} onClose={() => setAdjustmentReject(null)}><form className="page-stack" onSubmit={rejectAdjustment}><div className="request-detail-grid"><div><span>Personnel</span><strong>{adjustmentReject.personnel?.name || '—'}</strong></div><div><span>Amount</span><strong>{formatPeso(adjustmentReject.amount)}</strong></div></div><label className="form-field"><span>Rejection Details</span><textarea required minLength="3" rows="4" value={adjustmentReject.notes} onChange={(e) => setAdjustmentReject((current) => ({ ...current, notes: e.target.value }))} /></label><div className="modal-actions"><button className="secondary-button" type="button" onClick={() => setAdjustmentReject(null)}>Cancel</button><button className="danger-button" disabled={busy}>Reject Adjustment</button></div></form></Modal> : null}
 
       {adjustmentReversalApproval ? <ActionConfirmationModal title="Approve Payroll Adjustment Reversal" message="Approve this request? The adjustment will be reversed and removed from future payroll calculations while preserving its audit history." details={[{ label: 'Request', value: adjustmentReversalApproval.code }, { label: 'Reason', value: adjustmentReversalApproval.reason }]} confirmLabel="Approve Reversal" danger busy={busy} onCancel={() => setAdjustmentReversalApproval(null)} onConfirm={approveAdjustmentReversal} /> : null}
 

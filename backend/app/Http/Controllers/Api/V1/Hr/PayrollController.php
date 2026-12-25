@@ -73,7 +73,18 @@ class PayrollController extends Controller
     {
         $data=$request->validate(['personnel_id'=>['required','integer'],'effective_date'=>['required','date_format:Y-m-d'],'adjustment_type'=>['required','in:ALLOWANCE,BONUS,DEDUCTION,CORRECTION,OTHER'],'amount'=>['required','numeric','not_in:0'],'description'=>['required','string','max:255'],'reason'=>['required','string','max:2000'],'attachment_tokens'=>['sometimes','array','max:10'],'attachment_tokens.*'=>['required','uuid','distinct']]);
         try{$row=DB::transaction(function() use($request,$service,$documents,$data){$row=$service->createAdjustment($request->user(),$data);$documents->claimTokens($request->user(),$data['attachment_tokens']??[],'payroll','PAYROLL_ADJUSTMENT',(int)$row->id,'PAYROLL_ADJUSTMENT_SUPPORT');return $row;});}catch(DomainException $e){return response()->json(['message'=>$e->getMessage()],422);}
-        return response()->json(['message'=>'Payroll adjustment created.','adjustment'=>['id'=>$row->id,'code'=>$row->code,'status'=>$row->status]],201);
+        return response()->json(['message'=>'Payroll adjustment submitted for approval.','adjustment'=>['id'=>$row->id,'code'=>$row->code,'status'=>$row->status]],201);
+    }
+    public function approveAdjustment(Request $request, PayrollAdjustment $payrollAdjustment, PayrollService $service):JsonResponse
+    {
+        try{$row=$service->approveAdjustment($request->user(),$payrollAdjustment);}catch(DomainException $e){return response()->json(['message'=>$e->getMessage()],422);}
+        return response()->json(['message'=>'Payroll adjustment approved.','adjustment'=>['id'=>$row->id,'code'=>$row->code,'status'=>$row->status]]);
+    }
+    public function rejectAdjustment(Request $request, PayrollAdjustment $payrollAdjustment, PayrollService $service):JsonResponse
+    {
+        $data=$request->validate(['notes'=>['required','string','min:3','max:2000']]);
+        try{$row=$service->rejectAdjustment($request->user(),$payrollAdjustment,$data['notes']);}catch(DomainException $e){return response()->json(['message'=>$e->getMessage()],422);}
+        return response()->json(['message'=>'Payroll adjustment rejected.','adjustment'=>['id'=>$row->id,'code'=>$row->code,'status'=>$row->status]]);
     }
     public function reverseAdjustment(Request $request, PayrollAdjustment $payrollAdjustment, PayrollService $service, ReversalApprovalService $reversalApprovals, SupportingDocumentService $documents, WorkflowReasonService $reasons):JsonResponse
     {

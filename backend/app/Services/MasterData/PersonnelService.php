@@ -372,7 +372,7 @@ class PersonnelService
         $openAdjustmentDate = PayrollAdjustment::query()
             ->where('business_id', $personnel->business_id)
             ->where('personnel_id', $personnel->id)
-            ->whereIn('status', ['OPEN', 'IN_PAYROLL_DRAFT'])
+            ->whereIn('status', ['PENDING_APPROVAL', 'OPEN', 'IN_PAYROLL_DRAFT'])
             ->max('effective_date');
 
         $sources = array_filter([
